@@ -25,7 +25,15 @@ const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Star
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_default()
+    found(std::env::current_exe().unwrap_or_default(), std::process::id())
+}
+/// Where the program is that was started from there. Somebody may have moved or renamed it since. An update does so too, but
+/// puts the new one in its place.
+fn found(start: PathBuf, pid: u32) -> PathBuf {
+    if start.is_file() {
+        return start;
+    }
+    util::process_path(pid).map_or(start, PathBuf::from)
 }
 fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
@@ -136,6 +144,20 @@ pub fn refresh() {
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
 }
 
+const LINKS: &str = r"Software\Classes\smooth";
+/// Links that begin with `smooth://` lead to the installed copy.
+pub fn take_links() {
+    if !installed() {
+        return;
+    }
+    let (open, line) = (format!(r"{LINKS}\shell\open\command"), format!("\"{}\" --link \"%1\"", exe().display()));
+    if util::reg_text(HKEY_CURRENT_USER, &open, "").as_deref() != Some(&line) {
+        for (path, name, value) in [(LINKS, "", "URL:Smooth"), (LINKS, "URL Protocol", ""), (&open, "", &line)] {
+            let _ = util::reg_set_text(HKEY_CURRENT_USER, path, name, value);
+        }
+    }
+}
+
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
@@ -156,6 +178,7 @@ pub fn uninstall() -> Done {
     let _ = std::fs::remove_file(shortcut());
     crate::update::clean_beside(&to);
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
+    util::reg_delete_tree(HKEY_CURRENT_USER, LINKS);
     // A folder chosen by a variable may hold more than our files.
     let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
@@ -328,9 +351,28 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy, starts};
-    use std::path::Path;
+    use super::*;
 
+    #[test]
+    fn finds_a_program_that_was_moved_while_it_runs() {
+        let dir = std::env::temp_dir().join(format!("smooth-moved-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Programs")).unwrap();
+        let (start, moved) = (dir.join("a.exe"), dir.join("Programs").join("b (1).exe"));
+        std::fs::copy(util::system("ping.exe"), &start).unwrap();
+        let mut running = Command::new(&start).args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        let at_first = found(start.clone(), running.id());
+        std::fs::rename(&start, &moved).unwrap();
+        let later = found(start.clone(), running.id());
+        // An update puts another file there.
+        std::fs::write(&start, "new").unwrap();
+        let updated = found(start.clone(), running.id());
+        let _ = running.kill();
+        let _ = running.wait();
+        let same = later.canonicalize().ok() == moved.canonicalize().ok();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!((at_first, updated), (start.clone(), start));
+        assert!(same, "{later:?}");
+    }
     #[test]
     fn notices_that_the_copy_to_start_is_gone() {
         let here = std::env::current_exe().unwrap().display().to_string();

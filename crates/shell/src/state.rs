@@ -1,12 +1,15 @@
 //! Everything the interface can show, and everything it can ask for.
+use crate::ext::{Do, Exts, Tap};
 use crate::ui::Badge;
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::calendars::{self, Day};
 use smooth_core::color::{Color, Contrast, Palette};
 use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
-use smooth_core::date::{countdown, minutes, Date};
+use smooth_core::date::{countdown, Date};
 use smooth_core::edit::TextBox;
+use smooth_core::ext::manifest::SettingKind;
+use smooth_core::ext::Name;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::habits::Habits;
 use smooth_core::i18n::{self, tr};
@@ -59,6 +62,8 @@ pub enum What {
     Note,
     Settings(Page),
     Welcome(u8),
+    /// What an extension wants to be allowed.
+    Consent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +131,8 @@ pub enum Menu {
     /// One from the list of those that take the most, and the question before it is ended. The list may look different by then.
     Program(os::stats::Process),
     End(os::stats::Process),
+    /// The question before an extension is removed.
+    Forget(Name),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,12 +151,28 @@ pub enum Page {
     Keys,
     Ai,
     Feeds,
+    Extensions,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Islands,
+        Page::Apps,
+        Page::Home,
+        Page::Quick,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Extensions,
+        Page::Privacy,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +208,10 @@ pub enum Field {
     Clips,
     /// The search in the settings.
     Find,
+    /// One in a view of an extension, see `ext::mark`.
+    Ext(Name, u64),
+    /// A setting of an extension, by its key.
+    ExtSetting(Name, Name),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,6 +228,8 @@ pub enum Slide {
     Recent,
     Distance,
     Size,
+    /// One in a view of an extension.
+    Ext(Name, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +325,8 @@ pub enum Act {
     ChooseIcon(String),
     ResetIcon(String),
     CloseApp(String),
-    EndTask(String),
+    /// All programs of an app, or only that of one window.
+    EndTask(String, Option<isize>),
     EndProcess(u32),
     EndProgram(os::stats::Process),
     Window(isize),
@@ -331,6 +361,8 @@ pub enum Act {
     StashPin(u64),
     StashDelete(u64),
     StashClear,
+    /// Only what the list shows.
+    ClipsClear,
     /// Copy the words in a picture.
     Words(String),
     /// Look at what is selected in the list with all the room there is, or go back to the list.
@@ -416,6 +448,16 @@ pub enum Act {
     /// Ask for a new version now.
     LookForUpdate,
     Update,
+    /// Something in a view of an extension.
+    Tap(Tap),
+    Extension(Name, Do),
+    /// Choose the folder of an extension.
+    AddExtension,
+    /// One from the list.
+    AddListed(String),
+    LookAtList,
+    /// Let the extension in that is being shown.
+    Consent,
     ColorPicker,
     Quit,
     RestartExplorer,
@@ -426,6 +468,10 @@ pub enum IconRef {
     Glyph(char),
     App(String),
     File(String),
+    /// An emoji or a few letters.
+    Mark(String),
+    /// That of an extension.
+    Extension(Name),
 }
 
 #[derive(Clone)]
@@ -434,10 +480,21 @@ pub struct Hit {
     pub sub: String,
     pub icon: IconRef,
     pub act: Act,
+    /// What choosing it does, where that is neither opening nor copying.
+    pub verb: String,
     pub kind: &'static str,
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
     pub score: i32,
+}
+impl Hit {
+    pub fn verb(&self) -> &str {
+        match &self.act {
+            _ if !self.verb.is_empty() => &self.verb,
+            Act::Copy(_) => tr("Copy"),
+            _ => tr("Open"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -815,6 +872,7 @@ pub struct State {
     pub installed: bool,
     /// How far the settings were moved from the middle of the screen.
     pub settings_at: (f32, f32),
+    pub exts: Exts,
 }
 
 /// A screen, as the settings list it.
@@ -996,6 +1054,7 @@ impl State {
             autostart: false,
             installed: false,
             settings_at: (0.0, 0.0),
+            exts: Exts::default(),
         }
     }
     /// Whether things move, or are where they belong at once.
@@ -1022,6 +1081,11 @@ impl State {
         }
         let look = &self.cfg.look;
         self.pal = Palette::new(dark, accent, look.tint);
+        if let Some((_, t)) = self.exts.theme() {
+            if let Some(c) = if dark { &t.dark } else { &t.light } {
+                c.apply(&mut self.pal);
+            }
+        }
         let line = match look.border {
             Border::Normal => return,
             Border::Clear if dark => Color::WHITE.alpha(0.45),
@@ -1029,6 +1093,16 @@ impl State {
             Border::Off => Color::WHITE.alpha(0.0),
         };
         self.pal.rim = (line, line.alpha(line.a * 0.6));
+    }
+    /// How round corners are, where 1 is usual. A theme goes first.
+    pub fn corners(&self) -> f32 {
+        self.exts.theme().and_then(|t| t.1.corners).unwrap_or(self.cfg.look.corners) / 100.0
+    }
+    pub fn shadows(&self) -> f32 {
+        self.exts.theme().and_then(|t| t.1.shadows).unwrap_or(self.cfg.look.shadows) / 100.0
+    }
+    pub fn font(&self) -> &str {
+        self.exts.theme().and_then(|t| t.1.font.as_deref()).unwrap_or(&self.cfg.look.font)
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
@@ -1061,7 +1135,21 @@ impl State {
     }
     /// Whether dots stand for what is typed here.
     pub fn masked(&self, f: Field) -> bool {
-        f == Field::WifiPassword && !self.wifi_show
+        match f {
+            Field::WifiPassword => !self.wifi_show,
+            f => self.secret(f),
+        }
+    }
+    /// Whether what is typed here must not leave the field again.
+    pub fn secret(&self, f: Field) -> bool {
+        match f {
+            Field::WifiPassword => true,
+            Field::ExtSetting(n, key) => self.setting_kind(n, key) == Some(SettingKind::Secret),
+            _ => false,
+        }
+    }
+    pub fn setting_kind(&self, n: Name, key: Name) -> Option<SettingKind> {
+        self.exts.get(n)?.manifest.setting(key.as_str()).map(|s| s.kind)
     }
     /// The time at `secs` as the bar shows it.
     pub fn bar_clock(&self, secs: i64) -> String {
@@ -1110,11 +1198,19 @@ impl State {
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }
+    /// What is currently in a field including any active IME composition (preedit), for live search and filtering.
+    pub fn query(&self, f: Field) -> std::borrow::Cow<'_, str> {
+        match self.drafts.get(&f) {
+            Some(t) if t.composing() => std::borrow::Cow::Owned(t.display_text()),
+            Some(t) => std::borrow::Cow::Borrowed(t.text.as_str()),
+            None => std::borrow::Cow::Borrowed(""),
+        }
+    }
     /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
     /// it. In a search the best is always the first.
     pub fn newest(&self) -> usize {
         let kept = |id: &u64| self.stash.get(*id).is_some_and(|i| i.pinned);
-        self.clips.iter().position(|id| !kept(id)).filter(|_| self.draft(Field::Clips).trim().is_empty()).unwrap_or(0)
+        self.clips.iter().position(|id| !kept(id)).filter(|_| self.query(Field::Clips).trim().is_empty()).unwrap_or(0)
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
@@ -1142,9 +1238,8 @@ impl State {
         muted.contains(&n.aumid) || !muted.is_empty() && muted.contains(&self.sender(n))
     }
     pub fn sender_of(&self, id: &str, name: &str) -> String {
-        let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
-        let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).to_string()
+        let apps: Vec<(&str, &str)> = self.apps.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect();
+        smooth_core::toast::sender(id, name, &apps).to_string()
     }
     /// The list of notifications: the newest of each sender with the others behind it. With one sender there is nothing
     /// to keep apart.
@@ -1243,6 +1338,14 @@ impl State {
         } else {
             all
         }
+    }
+    /// The programs behind the windows of an app, or behind one of them: each window can have its own.
+    pub fn programs(&self, id: &str, window: Option<isize>) -> Vec<u32> {
+        let own = |w: &&os::wins::Win| self.owner.get(&w.hwnd).is_some_and(|o| o == id) && window.is_none_or(|h| h == w.hwnd);
+        let mut pids: Vec<u32> = self.wins.iter().filter(own).map(|w| w.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
     /// The window that a button stands for, if each has its own.
     pub fn one(&self, t: &Task) -> Option<&os::wins::Win> {
@@ -1463,9 +1566,11 @@ impl State {
         let picture = t.windows.iter().find_map(|w| self.badges.get(w)).cloned();
         picture.map(Badge::Picture).or_else(|| number(&t.id).or_else(of_window).map(Badge::Number))
     }
-    /// How far an app is with something; of several windows the one that will take longest.
+    /// How far an app is with something; of several windows the one that will take longest. Less than one per
+    /// cent is nothing to show: a program can say that it is at work and never get anywhere.
     pub fn progress(&self, t: &Task) -> Option<os::tray::Progress> {
-        t.windows.iter().filter_map(|w| self.progress.get(w)).filter(|_| self.cfg.bar.badges).min_by_key(|p| p.percent).copied()
+        let seen = |p: &&os::tray::Progress| self.cfg.bar.badges && (p.percent > 0 || p.pace != os::tray::Pace::Going);
+        t.windows.iter().filter_map(|w| self.progress.get(w)).filter(seen).min_by_key(|p| p.percent).copied()
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
@@ -1482,8 +1587,7 @@ impl State {
     /// The first event starting within the hour, own ones included.
     fn next_event(&self) -> Option<(i64, &str)> {
         let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
-        // Without a time they are kept at midnight.
-        let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
+        let own = self.own.iter().filter(|e| !e.is_all_day()).map(|e| (e.start, e.title.as_str()));
         events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
     }
     /// The address of the video call that starts then, once it is time to go there.
@@ -1505,7 +1609,7 @@ impl State {
         let (a, b) = (day.at(0), day.add(1).at(0));
         let (events, own) = self.planned(day);
         let mut v: Vec<_> = events.map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None, e.link.clone())).collect();
-        v.extend(own.map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i), None)));
+        v.extend(own.map(|(i, e)| (e.start, if e.is_all_day() { b } else { e.start }, e.title.clone(), String::new(), Some(i), None)));
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         v
     }
@@ -1763,7 +1867,7 @@ pub mod tests {
         assert!(st.between_songs(None, false) && !st.between_songs(Some(&track("a", true)), false));
         assert!(!st.between_songs(Some(&paused), false), "the song stays in the pill anyway");
         st.now = Date::new(2026, 12, 24).at(14 * 60 + 30);
-        st.own = vec![OwnEvent { title: "Dentist".into(), start: st.now + 600 }];
+        st.own = vec![OwnEvent { title: "Dentist".into(), start: st.now + 600, all_day: None }];
         assert!(st.between_songs(Some(&paused), false));
         assert!(!st.between_songs(Some(&paused), true) && !st.between_songs(Some(&other), false));
     }
@@ -1864,6 +1968,11 @@ pub mod tests {
             st.progress(&Task { id: "a".into(), windows: windows.to_vec(), pinned: false }).map(|p| p.percent)
         };
         assert_eq!((of(&[1, 2, 3], true), of(&[1, 2], true), of(&[1], true), of(&[2], false)), (Some(12), Some(98), None, None));
+        // At work, but nothing to show for it yet.
+        st.cfg.bar.badges = true;
+        st.progress = [(4, at(0)), (5, os::tray::Progress { percent: 0, pace: os::tray::Pace::Paused }), (6, at(1))].into();
+        let of = |windows: &[isize]| st.progress(&Task { id: "a".into(), windows: windows.to_vec(), pinned: false }).map(|p| p.percent);
+        assert_eq!((of(&[4]), of(&[5]), of(&[4, 6])), (None, Some(0), Some(1)));
     }
     #[test]
     fn a_pinned_profile_is_known_without_a_window() {
@@ -1888,14 +1997,14 @@ pub mod tests {
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
-        st.own = (0..5).map(|h| OwnEvent { title: "x".into(), start: d.at(h * 60) }).collect();
+        st.own = (0..5).map(|h| OwnEvent { title: "x".into(), start: d.at(h * 60), all_day: None }).collect();
         assert_eq!([st.count(d, 3), st.count(d, 9), st.count(d.add(1), 3), st.count(d.add(2), 3)], [3, 6, 1, 0]);
     }
     #[test]
     fn the_pill_shows_events_of_your_own() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let d = Date::new(2026, 12, 24);
-        let own = |title: &str, start| OwnEvent { title: title.into(), start };
+        let own = |title: &str, start| OwnEvent { title: title.into(), start, all_day: None };
         st.now = d.at(14 * 60 + 30);
         st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
         assert_eq!(st.pill(0), Pill::Next(d.at(15 * 60), "Dentist".into()));
@@ -1905,5 +2014,25 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+        st.own = vec![OwnEvent { title: "Birthday".into(), start: d.add(1).at(0), all_day: Some(true) }];
+        assert_eq!(st.next_event(), None);
+        // One explicitly timed at midnight does start then.
+        st.own = vec![OwnEvent { title: "Midnight deploy".into(), start: d.add(1).at(0), all_day: Some(false) }];
+        assert_eq!(st.next_event(), Some((d.add(1).at(0), "Midnight deploy")));
+    }
+    #[test]
+    fn query_includes_active_ime_preedit() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        assert_eq!(st.query(Field::Search), "");
+        st.drafts.entry(Field::Search).or_default().set_preedit("zalo", 4);
+        assert_eq!(st.query(Field::Search), "zalo");
+        assert_eq!(st.draft(Field::Search), "");
+        let t = st.drafts.entry(Field::Search).or_default();
+        t.commit_preedit("zalo");
+        t.insert(" ");
+        t.set_preedit("pc", 2);
+        assert_eq!(st.query(Field::Search), "zalo pc");
+        st.drafts.get_mut(&Field::Search).unwrap().preedit = None;
+        assert_eq!(st.query(Field::Search), "zalo ");
     }
 }

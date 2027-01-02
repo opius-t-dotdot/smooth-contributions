@@ -94,6 +94,9 @@ To put a moving value somewhere *at once*, start an animation of a millisecond (
 and is wrong now and then: the compositor skips a value it believes to be there already, and does not know where an animation has left it.
 For the same reason a spring from a value to the same value is not started at all.
 
+A spring does not end by itself. Once it has come to rest, Windows wakes the thread that started it for every picture on the screen, until something takes
+its place. So all of them are started in `compose/springs.rs`, which puts each one where it ends when it has got there. Measured on Windows 10.
+
 If Windows is set to show no animations, or `look.animations` says so, values jump and only short fades remain.
 
 ## Painting
@@ -227,7 +230,8 @@ goes back to where it was before Start.
 `core/stash.rs` keeps the list, `shell/clips.rs` does everything with it. Pictures are saved the way they were copied, each in a folder
 of its own, so that the file can have a name that says something wherever it is dragged to. The folder is named after the
 picture, so the same one is never there twice. There is room for 60 pictures and 150 other things, or for fewer or more if somebody wants that; what
-is kept for good does not count. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
+is kept for good does not count. The button that clears the list under Win+V goes by what the list shows, so after a search or with only the
+pictures it leaves the rest alone. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
 
 The list and its pictures are sealed with the key Windows keeps for the user (`platform/vault.rs`), so another account, or a disk in another
 computer, shows nothing. It does not help against programs of the same user. What older versions wrote is read as it is. A picture that another
@@ -278,6 +282,10 @@ goes, and a screenshot that nobody took flies back into the pill.
 Whoever asks Explorer for something waits for its answer. That is what the thread `taskbar` is for: the interface only ever leaves a
 request there and goes on, even if Explorer never answers. On the way out it waits two seconds, and leaves the rest to the guard.
 
+Programs that ask whether the taskbar hides itself hear that it does not (`answer_appbar`): it never comes back, and browsers would leave two
+lines of pixels free for it below a maximised window. Explorer puts its own taskbar in front now and then, for up to two seconds, and then
+it answers itself. What is maximised does not ask again on its own, so it has to work out its frame anew once we are back (`look_again`).
+
 The bar reserves its strip as an ordinary app bar, so maximised windows end above it. How high that is depends on the distance from the
 edge, which one can choose; the windows hear of a new one only when the slider is at rest. A bar that hides by itself reserves nothing.
 Explorer does not always say so when it drops the strip, so the look every two seconds (see *Hiding*) compares the work area too, and asks for
@@ -313,6 +321,9 @@ goes by a list of its own that nobody can read, so the two may disagree. `wins.r
 `core/tasks.rs` decides: it stays out unless its app is in `always_show`. The same goes for windows that let clicks through. Tool windows and
 windows that belong to another one are never offered.
 
+Nor does Windows tell anybody when a window that is there already comes back onto the taskbar with `AddTab`. So one that is not on the bar
+when it is shown or comes to the front is looked at again after a second (`Tick::Newcomer`).
+
 ## Hiding
 
 What a screen shows of the bar is one of four things (`Side` in `shell/overlay.rs`): all of it, only the pill, only a panel in the middle
@@ -335,8 +346,12 @@ reaches it), whether the pointer called it back, whether something of it is open
 - In Xbox mode every screen counts as covered by a game, and the bar reserves no space. Windows says when that mode begins and ends.
 - Pointing at “Show desktop” shows the desktop by the same effect of Windows as the preview of a window, if peeking is on.
 - “Show desktop” puts the desktop in front of a program in full screen without minimising it. What is behind the desktop covers nothing.
+- Nor does a window that has the size of the screen but cannot be seen: wholly see-through, or cut to a smaller shape.
 - The window of a screenshot tool lies over everything, the bar too, and the taskbar would not show it. The bar stays where it is below it, instead of
-  leaving and coming back for every screenshot.
+  leaving and coming back for every screenshot. Some tools, Snow Shot for one, show that window again without putting it above all others. So Smooth
+  hears of it when it is shown (`Change::Capture`), goes right behind it, and is not raised above it until it is gone.
+  Such a tool has a window for every screen, and only one of them is in front. So nothing of ours is raised on
+  a screen where one lies over it (`wins::hidden`), or the open settings would be there twice: in the picture and above it.
 - The space between an island and the edge belongs to the island. The pointer that called the bar is right there, so it already points at something,
   and the edge is easy to hit.
 - To notice windows that come close, Smooth listens to the end of every move, and to changes of place only from the thread of the window in
@@ -619,9 +634,30 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 | `update.json` | which version ran last, and which one you have been told about |
 | `usage-history.json` | time, percentage and reset boundaries per plan and limit, keyed by a hash of the source and window |
 | `claude.json`, `claude-….json` | the last plan limits Claude Code reported, one file for each account |
+| `extensions.json`, `extensions` | which extensions there are, what they may do and what they remember; the folder has those from the list |
+| `catalogue` | the last list of extensions, and their icons |
+| `host` | the process for extensions, in the version that belongs to the program |
 | `crash.txt` | the last panic, if there was one; it is not sent anywhere |
 
 Every file is written next to the old one and then swapped in, so a power cut leaves either the old or the new version.
+
+## Extensions
+
+How one is written is in [EXTENSIONS.md](EXTENSIONS.md). What holds on the side of Smooth:
+
+- A script never draws. It says what there is as a tree of pieces (`core::ext::node`), `core::ext::page` finds the places and `views::ext` paints them with the same functions as everything else. So a theme, a scale or a language from right to left needs nothing from an author, and a bad view can look odd but cannot be slow or cover something.
+- Every extension has a process of its own, `smooth-host`, with QuickJS in it. It is an AppContainer without a single capability, in a job with a limit for memory and no child processes (`platform::jail`). Both walls have to fall before a script sees a file. `crates/host/tests/walls.rs` starts a program in there that tries to get out.
+- The process can only write lines to Smooth. Each is parsed into `ext::Said`, and `App::wants` compares what it asks for with what the user has allowed. The check is never in the script or the host, because those are on the other side.
+- Requests are made by Smooth, only over https and only to the places that were agreed to, also after a redirect. A secret is filled into the header there, and only for the places it was meant for.
+- A view in the place of one of Smooth has to be ready when it opens. Otherwise, and after every mistake, the one of Smooth opens, so Alt+Tab cannot break.
+- Three ends within ten minutes and it stays away. When Smooth itself has crashed twice in a row, all of them do.
+- An island of an extension that is not there is kept in the configuration and shows nothing, so it is back in its place after a repair.
+- They come from a list in another repository, [smooth-extensions](https://github.com/fursonek/smooth-extensions). The first line is a signature over the rest, and the public keys are in `core::ext::index`. A list that is older than the one that is known is not taken, and a package has to have the sum that stands in the list. So neither a stranger on the way nor a changed repository can bring something in.
+- What is fetched waits in `extensions/.new` until the user has agreed. Only then it moves into its place, and if that does not work the one before stays.
+- Verified ones are kept up to date by themselves, unless the new version wants more than what was agreed to. Somebody who has a verified version is never moved to one that nobody has read.
+- What is blocked in the list is switched off, and stays off without a network. Those from a folder of the user are never touched.
+- `smooth://install/<id>` starts `smooth --link`, which writes the link down and wakes the copy that runs. Nothing in a link is believed but the id, and it only leads to the question whether to add it.
+- `smooth-host.exe` is a file of its own in the release and is fetched for the first extension, because most people need none. The program knows its sum from when it was built (`SMOOTH_HOST_SUM`).
 
 ## Trying things
 
@@ -631,6 +667,7 @@ Every file is written next to the old one and then swapped in, so a power cut le
 - `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.
 - `SMOOTH_HOME` is the data folder. Two copies with different folders can run at once.
+- `SMOOTH_CATALOGUE` is a folder that stands for the list of extensions and its packages: `index`, `<id>/<file>`, and `smooth-host.exe`. It has to be signed like the real one.
 - `SMOOTH_SCREEN=1` uses that monitor only, counted from 0; `1,2` uses both. `SMOOTH_TEST=1` is for automatic checks: the program takes neither the focus nor the clipboard.
 - `cargo run -p smooth-platform --example probe -- <part>` prints what the platform layer sees.
 

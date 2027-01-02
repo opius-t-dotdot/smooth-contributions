@@ -1,9 +1,11 @@
 //! Right-click menus.
+use crate::ext::Do;
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
 use smooth_core::config::{AtRest, Bar, Calendar, Config, DateShows, Detail, Engine};
+use smooth_core::ext::Name;
 use smooth_core::i18n::tr;
 use smooth_core::jumps;
 use smooth_core::removal::{self, Remove};
@@ -36,6 +38,10 @@ pub fn question(st: &State, id: &str) -> String {
         _ => st.app_name(id),
     };
     tr("Uninstall {}?").replace("{}", &name)
+}
+pub fn forgetting(st: &State, n: Name) -> String {
+    let name = st.exts.get(n).map_or(n.as_str(), |e| &e.manifest.name);
+    tr("Remove {}?").replace("{}", name)
 }
 pub fn ending(st: &State, p: &Process) -> String {
     tr("End {}?").replace("{}", &st.app_name(&p.exe))
@@ -95,7 +101,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 v.push(None);
                 // Explorer is also the desktop.
                 if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
-                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
+                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone(), None)));
                 }
                 // Last, where Windows has it.
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
@@ -104,6 +110,11 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::One(id, window) => {
             let mut v = items(st, ctx, &Menu::App(id.clone()));
+            for i in v.iter_mut().flatten() {
+                if let Act::EndTask(_, only) = &mut i.act {
+                    *only = Some(*window);
+                }
+            }
             if st.windows_on(id, ctx.monitor).len() > 1 {
                 v.push(i(g::CLOSE, tr("Close window"), Act::CloseWindow(*window)));
             }
@@ -158,6 +169,10 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         Menu::End(p) => {
             let lost = says(NOTE, tr("What is not saved in it is lost").into());
             vec![says(QUESTION, ending(st, p)), lost, None, bad(g::STOP, tr("End task"), Act::EndProgram(p.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
+        }
+        Menu::Forget(n) => {
+            let lost = says(NOTE, tr("Its settings and what it has stored go with it").into());
+            vec![says(QUESTION, forgetting(st, *n)), lost, None, bad(g::DELETE, tr("Remove"), Act::Extension(*n, Do::Remove)), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::File(path) => {
             let mut v = vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))];
@@ -492,6 +507,22 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_icon_of_one_window_ends_only_its_program() {
+        let mut st = crate::ui::tests::state();
+        for (hwnd, pid) in [(10, 100), (11, 200), (12, 200)] {
+            st.wins.push(smooth_platform::wins::Win { hwnd, title: "x".into(), aumid: "a".into(), exe: String::new(), pid, minimized: false, monitor: 1 });
+            st.owner.insert(hwnd, "a".into());
+        }
+        let ends = |m| {
+            let act = items(&st, crate::ui::tests::screen(1080.0), &m).into_iter().flatten().find(|i| i.label == "End task").map(|i| i.act);
+            let Some(Act::EndTask(id, window)) = act else { panic!("no way to end it") };
+            st.programs(&id, window)
+        };
+        assert_eq!(ends(Menu::App("a".into())), [100, 200]);
+        assert_eq!((ends(Menu::One("a".into(), 10)), ends(Menu::One("a".into(), 11))), (vec![100], vec![200]));
+        assert!(ends(Menu::One("a".into(), 13)).is_empty(), "one that is gone takes no other along");
+    }
     #[test]
     fn the_typeface_in_use_comes_first_and_only_once() {
         let mut st = crate::ui::tests::state();
